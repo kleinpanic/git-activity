@@ -51,7 +51,8 @@ _FONT: dict[str, tuple[str, ...]] = {
     " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
 }
 
-GLYPHS = {**_FONT, **{c.lower(): _FONT[c] for c in "abcdefghijklmnopqrstuvwxyz" if c in _FONT}}
+# Uppercase only: lowercase input is rejected (see module docstring).
+GLYPHS = dict(_FONT)
 # SUPPORTED is exposed as the same dict as GLYPHS so callers can iterate
 # `.items()` and inspect each glyph, and `c in SUPPORTED` still works for
 # the membership check the CLI uses.

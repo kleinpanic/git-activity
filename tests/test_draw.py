@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -67,12 +67,13 @@ def test_plan_draw_counts_lit_pixels(tmp_path):
     img_path = tmp_path / "draw.png"
     img.save(img_path)
     plan = gg.plan_draw(_ns(str(img_path), "2026-01-01", "2026-12-31"))
-    # Three day-columns with 7, 4, 0 commits respectively.
-    sorted_counts = sorted(plan.counts.values(), reverse=True)
-    assert sorted_counts[0] == 7
-    assert sorted_counts[1] == 4
-    # col 2 should be absent from counts entirely
-    assert min(plan.counts.values()) >= 4
+    # Columns are weeks, rows are Sun..Sat, one commit per lit pixel.
+    # Rightmost column is the week of 2026-12-31 (Sunday 2026-12-27).
+    first_sunday = date(2026, 12, 27) - timedelta(weeks=2)
+    expected = {first_sunday + timedelta(days=r): 1 for r in range(7)}
+    expected.update({first_sunday + timedelta(days=7 + r): 1 for r in range(4)})
+    assert plan.counts == expected
+    assert plan.total == 11
 
 
 def test_plan_draw_image_path_required():

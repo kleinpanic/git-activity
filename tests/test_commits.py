@@ -204,3 +204,15 @@ def test_commit_one_writes_unique_files_per_salt(tmp_path):
     files = [f for f in os.listdir(repo) if f.startswith("c_")]
     assert len(files) == 2
     assert len(set(files)) == 2
+
+def test_materialize_does_not_commit_other_staged_files(tmp_path):
+    repo = str(tmp_path / "repo")
+    _init_repo(repo)
+    Path(repo, "unrelated.txt").write_text("staged by the user\n")
+    _git("add", "unrelated.txt", cwd=repo)
+    materialize(_plan_range("2024-06-01", "2024-06-01", 1), repo=repo,
+                apply=True, prefix="gradient")
+    committed = _git("show", "--name-only", "--format=", "HEAD", cwd=repo)
+    assert "unrelated.txt" not in committed
+    # Still staged, untouched.
+    assert "unrelated.txt" in _git("diff", "--cached", "--name-only", cwd=repo)

@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from font_5x7 import HEIGHT, SUPPORTED, glyph_rows, render_text
-
 import generate_gradient as gg
+from font_5x7 import HEIGHT, SUPPORTED, glyph_rows, render_text
 
 
 def _ns(text: str, start: str, end: str, **kw) -> object:
@@ -86,22 +85,42 @@ def test_render_text_unsupported_char_raises():
 
 
 def test_plan_text_lands_on_saturday():
-    # --start must be early enough that the 29-column "KLEIN" string fits
-    # without overflowing: start_col = sat_date - (text_cols - 1) = 2026-07-11.
-    # Passing --start 2026-07-11 keeps the rightmost column on 2026-08-08.
-    plan = gg.plan_text(_ns("KLEIN", "2026-07-11", "2026-08-04"))
-    # Rightmost column should fall on the Saturday of the week containing --end.
-    # The Saturday of the week containing 2026-08-04 (Tue) is 2026-08-08.
+    plan = gg.plan_text(_ns("KLEIN", "2026-01-01", "2026-08-04"))
+    # N's last column is fully lit, so the last commit falls on the
+    # Saturday of the week containing --end (2026-08-04 is a Tuesday).
     assert plan.end == date(2026, 8, 8)
 
 
-def test_plan_text_width_in_commit_days():
-    plan = gg.plan_text(_ns("KLEIN", "2026-08-01", "2026-12-31"))
-    # 5 letters x 5 cols + 4 gaps = 29 day-columns. Six of those columns
-    # have zero lit pixels (4 gap cols + the I glyph's all-zero cols 0 and
-    # 4), so 23 columns actually receive commits.
-    days_with_commits = sum(1 for d in plan.counts if plan.counts[d] > 0)
-    assert days_with_commits == 23
+def test_plan_text_maps_columns_to_weeks_and_rows_to_weekdays():
+    plan = gg.plan_text(_ns("KLEIN", "2026-01-01", "2026-08-04"))
+    rows = render_text("KLEIN")
+    # 29 columns = 29 weeks; the first one starts 28 weeks before the
+    # Sunday of the --end week (2026-08-02).
+    first_sunday = date(2026, 8, 2) - timedelta(weeks=28)
+    expected = {
+        first_sunday + timedelta(days=7 * c + r): 1
+        for c in range(len(rows[0]))
+        for r in range(HEIGHT)
+        if rows[r][c] == "1"
+    }
+    assert plan.counts == expected
+    # K's first column is fully lit: one commit on each day Sun..Sat.
+    assert all(first_sunday + timedelta(days=r) in plan.counts for r in range(7))
+    assert plan.start == first_sunday
+
+
+def test_plan_text_total_is_lit_pixel_count():
+    plan = gg.plan_text(_ns("KLEIN", "2026-01-01", "2026-08-04"))
+    lit = sum(row.count("1") for row in render_text("KLEIN"))
+    assert plan.total == lit == 71
+
+
+def test_plan_text_slides_right_when_too_wide():
+    # 29 weeks don't fit between these dates, so the text starts on the
+    # first Sunday on/after --start (2026-07-11 is a Saturday).
+    plan = gg.plan_text(_ns("KLEIN", "2026-07-11", "2026-08-04"))
+    assert plan.start == date(2026, 7, 12)
+    assert min(plan.counts) >= date(2026, 7, 11)
 
 
 def test_plan_text_unsupported_rejected():

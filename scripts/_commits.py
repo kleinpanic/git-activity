@@ -41,7 +41,7 @@ def run_git(args: list[str], cwd: str, env: dict | None = None) -> str:
     r = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(
-            f"git {' '.join(args)} failed (rc={r.returncode}): {r.stderr.strip()}"
+            f"{' '.join(args)} failed (rc={r.returncode}): {r.stderr.strip()}"
         )
     return r.stdout.strip()
 
@@ -86,7 +86,9 @@ def commit_one(
             [
                 "git", "-c", f"user.name={NAME}", "-c", f"user.email={EMAIL}",
                 "-c", "commit.gpgsign=false",
-                "commit", "-m", message,
+                # Commit only the scratch file, never anything else the
+                # user happened to have staged.
+                "commit", "-m", message, "--", fname,
             ],
             cwd=repo,
             env=env,

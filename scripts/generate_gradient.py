@@ -23,11 +23,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections import defaultdict
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _commits import EMAIL, Plan, cap_counts, materialize
+from _commits import EMAIL, Plan, cap_counts, materialize, run_git
 from font_5x7 import HEIGHT, render_text
 from font_5x7 import SUPPORTED as FONT_SUPPORTED
 
@@ -67,13 +66,45 @@ def plan_gradient(args: argparse.Namespace) -> Plan:
     return Plan(counts=counts, start=args.start, end=args.end)
 
 
-def plan_text(args: argparse.Namespace) -> Plan:
-    """Render `text` in the 5x7 font, place it on the graph right-aligned.
+def _week_sunday(d: date) -> date:
+    """The Sunday that starts d's week on the contribution graph."""
+    return d - timedelta(days=(d.weekday() + 1) % 7)
 
-    The text's right edge ends on the Saturday of the week containing
-    --end. Each "lit" pixel becomes one commit on its day; each "unlit"
-    pixel becomes zero. The total commits per day are the count of lit
-    pixels in that day's column.
+
+def _place_bitmap(rows: list[str], start: date, end: date) -> dict[date, int]:
+    """Map a 7-row bitmap onto the contribution graph.
+
+    The graph is laid out with one column per week and one row per weekday
+    (row 0 = Sunday .. row 6 = Saturday), so bitmap column `c`, row `r`
+    lands on `first_sunday + 7*c + r`. Each lit pixel ('1') becomes one
+    commit on its day.
+
+    The rightmost column is the week containing `end` (so its last row is
+    that week's Saturday). If the bitmap is too wide for that and would
+    start before `start`, it slides right so the leftmost column is the
+    first full week on or after `start`, and the right side may then run
+    past `end` (the caller can move --end).
+    """
+    width = len(rows[0])
+    first_sunday = _week_sunday(end) - timedelta(weeks=width - 1)
+    if first_sunday < start:
+        first_sunday = _week_sunday(start + timedelta(days=6))
+
+    counts: dict[date, int] = {}
+    for col in range(width):
+        for row in range(HEIGHT):
+            if rows[row][col] == "1":
+                counts[first_sunday + timedelta(days=7 * col + row)] = 1
+    return counts
+
+
+def plan_text(args: argparse.Namespace) -> Plan:
+    """Render `text` in the 5x7 font and place it on the graph.
+
+    Each font column is one week and each font row one weekday (Sun..Sat),
+    so the letters read on the graph the way they look in the font. Each
+    lit pixel becomes one commit. The text's right edge ends on the
+    Saturday of the week containing --end (see `_place_bitmap`).
     """
     if not args.text:
         raise SystemExit("text mode: --text is required")
@@ -84,38 +115,21 @@ def plan_text(args: argparse.Namespace) -> Plan:
         )
 
     rows = render_text(args.text)  # list of 7 strings
-    text_cols = len(rows[0])
-    if text_cols == 0:
+    if not rows[0]:
         raise SystemExit("text mode: empty text")
 
-    # Place the rightmost column on the Saturday of the week containing --end.
-    sat_date = args.end + timedelta(days=_days_to_saturday(args.end))
-
-    # Place the rightmost column of the text on sat_date.
-    start_col = sat_date - timedelta(days=text_cols - 1)
-    if start_col < args.start:
-        # The text would overflow the requested start. Slide so the
-        # leftmost column lands on --start, and let the right side extend
-        # past --end if needed (caller can shorten --end).
-        start_col = args.start
-
-    counts: dict[date, int] = defaultdict(int)
-    for col_idx in range(text_cols):
-        col_date = start_col + timedelta(days=col_idx)
-        # Each column maps to one day on the contribution graph; that day's
-        # commit count is the number of lit pixels in the column (rows
-        # 0..6 = Sun..Sat). Per-day cap is applied later by cap_counts().
-        lit = sum(1 for r in range(HEIGHT) if rows[r][col_idx] == "1")
-        if lit:
-            counts[col_date] = lit
-
-    plan_start = min(counts) if counts else args.start
-    plan_end = max(counts) if counts else args.end
-    return Plan(counts=dict(counts), start=plan_start, end=plan_end)
+    counts = _place_bitmap(rows, args.start, args.end)
+    if not counts:  # e.g. text was only spaces
+        return Plan(counts={}, start=args.start, end=args.end)
+    return Plan(counts=counts, start=min(counts), end=max(counts))
 
 
 def plan_draw(args: argparse.Namespace) -> Plan:
-    """Load a PNG/JPG and treat each non-transparent/bright pixel as lit."""
+    """Load a 7-px-tall image; each dark, opaque pixel is one commit.
+
+    Image columns are weeks and rows are weekdays (Sun..Sat), placed the
+    same way as text mode (see `_place_bitmap`).
+    """
     if not args.image:
         raise SystemExit("draw mode: --image is required")
     try:
@@ -125,38 +139,33 @@ def plan_draw(args: argparse.Namespace) -> Plan:
             "draw mode requires Pillow. Install with: pip install Pillow"
         ) from e
 
-    img = Image.open(args.image).convert("RGBA")
+    with Image.open(args.image) as src:
+        img = src.convert("RGBA")
     # GitHub graph is 7 rows tall. Width = weeks; we leave width = image
     # width as given. Caller can resize the image to fit the desired span.
     w, h = img.size
-    if h != 7:
+    if h != HEIGHT:
         raise SystemExit(
             f"draw mode: image must be exactly 7 pixels tall (got {h}). "
             "Resize the image so height == 7 before passing."
         )
 
-    # Place the rightmost column on the Saturday of the week containing --end.
-    sat_date = args.end + timedelta(days=_days_to_saturday(args.end))
-
-    start_col = sat_date - timedelta(days=w - 1)
-    if start_col < args.start:
-        start_col = args.start
-
-    counts: dict[date, int] = defaultdict(int)
-    for x in range(w):
-        col_date = start_col + timedelta(days=x)
-        for y in range(7):  # rows are Sun..Sat
+    rows: list[str] = []
+    for y in range(HEIGHT):  # rows are Sun..Sat
+        row = ""
+        for x in range(w):
             r, g, b, a = img.getpixel((x, y))
             # Treat pixels with alpha > 128 and brightness < 128 as lit.
-            if a > 128 and (r + g + b) / 3 < 128:
-                counts[col_date] += 1
+            row += "1" if a > 128 and (r + g + b) / 3 < 128 else "0"
+        rows.append(row)
 
+    counts = _place_bitmap(rows, args.start, args.end)
     # All-white / transparent image -> no lit pixels. Return an empty
     # plan anchored on the requested window instead of crashing on
     # min(counts).
     if not counts:
         return Plan(counts={}, start=args.start, end=args.end)
-    return Plan(counts=dict(counts), start=min(counts), end=max(counts))
+    return Plan(counts=counts, start=min(counts), end=max(counts))
 
 
 # ────────────────────────────── preview ──────────────────────────────
@@ -165,22 +174,20 @@ def plan_draw(args: argparse.Namespace) -> Plan:
 def preview_plan(plan: Plan) -> None:
     """Print a 7-row ASCII rendering of the plan so the user can eyeball it.
 
-    Rows are Sun..Sat (matching GitHub's contribution-graph layout).
-    Lit pixels show '#', unlit show '.'.
+    One column per week, rows Sun..Sat (GitHub's contribution-graph
+    layout). Days with commits show '#', days without show '.'.
     """
     if not plan.counts:
         print("  (plan is empty)")
         return
-    span = (plan.end - plan.start).days + 1
-    # Build a 7xspan grid
-    grid: list[list[str]] = [[".\u00a0" for _ in range(span)] for _ in range(7)]
-    for i in range(span):
-        d = plan.start + timedelta(days=i)
-        n = plan.counts.get(d, 0)
+    first = _week_sunday(plan.start)
+    weeks = (_week_sunday(plan.end) - first).days // 7 + 1
+    grid: list[list[str]] = [["." for _ in range(weeks)] for _ in range(HEIGHT)]
+    for d, n in plan.counts.items():
         if n:
-            row = (d.weekday() + 1) % 7  # Sun=0..Sat=6
-            grid[row][i] = "#"
-    print(f"  contribution-graph preview (Sun..Sat, {span} days):")
+            offset = (d - first).days
+            grid[offset % 7][offset // 7] = "#"
+    print(f"  contribution-graph preview (Sun..Sat, {weeks} weeks):")
     for row in grid:
         print("  " + "".join(row))
 
@@ -231,7 +238,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--labels", action="store_true",
-        help="Print Mon/YY/Sun/YY boundary labels above the preview (for text/draw debugging).",
+        help="Accepted for compatibility; currently has no effect.",
     )
     return p.parse_args(argv)
 
@@ -291,6 +298,18 @@ def main(argv: list[str] | None = None) -> int:
         print("DRY-RUN. Re-run with --apply to create commits.")
         print("  (Commits use author email:", EMAIL, ")")
         return 0
+
+    # Commits go into the checkout this script lives in. Refuse to write
+    # anywhere else (e.g. an installed copy under site-packages).
+    try:
+        top = run_git(["git", "rev-parse", "--show-toplevel"], cwd=REPO)
+    except (RuntimeError, OSError) as e:
+        raise SystemExit(f"--apply: {REPO} is not a git checkout ({e})") from e
+    if os.path.realpath(top) != os.path.realpath(REPO):
+        raise SystemExit(
+            f"--apply: {REPO} is not the top of a git checkout (top is {top}); "
+            "run the script from a clone of this repo"
+        )
 
     materialize(plan, repo=REPO, apply=True, prefix=args.mode)
     return 0
